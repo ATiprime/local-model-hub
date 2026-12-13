@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::io::Read;
 use std::process::{Child, Command};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -232,6 +233,23 @@ fn port_open(port: u16) -> bool {
     .is_ok()
 }
 
+/// 把模型输出里的 markdown 噪声（**、行首 #）去掉，显示成干净正文
+fn clean_md(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, line) in s.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let mut l = line;
+        let trimmed = l.trim_start();
+        if trimmed.starts_with('#') {
+            l = trimmed.trim_start_matches('#').trim_start();
+        }
+        out.push_str(&l.replace("**", ""));
+    }
+    out
+}
+
 /// 文本服务是否真的加载完权重（llama-server 的 /health 为 ok 才算就绪）
 fn text_ready() -> bool {
     let agent = ureq::Agent::config_builder()
@@ -461,12 +479,21 @@ fn clean_frames_dirs() -> usize {
     n
 }
 
+/// 流式对话事件：逐字增量 / 结束 / 出错
+enum ChatEvent {
+    Delta(String),
+    Done,
+    Err(String),
+}
+
 struct ChatState {
     msgs: Vec<(bool, String)>,
     input: String,
     busy: bool,
     started: Option<Instant>,
-    rx: Option<Receiver<Result<String, String>>>,
+    /// 当前这一轮已经收到的字符数，用于显示「已输出 N 字」
+    got: usize,
+    rx: Option<Receiver<ChatEvent>>,
 }
 
 impl ChatState {
@@ -479,6 +506,7 @@ impl ChatState {
             input: String::new(),
             busy: false,
             started: None,
+            got: 0,
             rx: None,
         }
     }
@@ -490,11 +518,14 @@ impl ChatState {
         }
         self.input.clear();
         self.msgs.push((true, text));
+        self.msgs.push((false, String::new())); // 占位，增量会往这里追加
         self.busy = true;
+        self.got = 0;
         self.started = Some(Instant::now());
 
         let mut history: Vec<serde_json::Value> = Vec::new();
-        for (is_user, m) in self.msgs.iter() {
+        // 最后一条空的 assistant 占位不参与历史
+        for (is_user, m) in self.msgs.iter().take(self.msgs.len() - 1) {
             history.push(json!({
                 "role": if *is_user { "user" } else { "assistant" },
                 "content": m
@@ -507,10 +538,10 @@ impl ChatState {
                 "messages": history,
                 "temperature": 0.7,
                 "max_tokens": 900,
-                // Qwen3 默认会先长篇“思考”再作答，这里关掉思考直接回答
+                "stream": true,
                 "chat_template_kwargs": { "enable_thinking": false }
             });
-            let res = (|| -> Result<String, String> {
+            let res = (|| -> Result<(), String> {
                 // 等模型真正加载完（/health=ok），避免刚点发送就撞上 503
                 let deadline = Instant::now() + Duration::from_secs(240);
                 while Instant::now() < deadline {
@@ -522,68 +553,141 @@ impl ChatState {
                 if !text_ready() {
                     return Err("文本服务启动超时（240 秒），请检查模型文件是否完整".into());
                 }
+
+                let agent = ureq::Agent::config_builder()
+                    .timeout_global(None)
+                    .build()
+                    .new_agent();
                 let mut last = String::new();
-                for _ in 0..6 {
-                    let sent =
-                        ureq::post(&format!("http://127.0.0.1:{}/v1/chat/completions", LLM_PORT))
-                            .header("Content-Type", "application/json")
-                            .send_json(&body);
-                    match sent {
-                        Ok(mut resp) => {
-                            let txt = resp
-                                .body_mut()
-                                .read_to_string()
-                                .map_err(|e| format!("读取失败: {e}"))?;
-                            let v: serde_json::Value =
-                                serde_json::from_str(&txt).map_err(|e| format!("解析失败: {e}"))?;
-                            if let Some(err) = v["error"]["message"].as_str() {
-                                // 加载中（503）时稍等再试
-                                last = err.to_string();
-                                std::thread::sleep(Duration::from_millis(800));
-                                continue;
-                            }
-                            let content = v["choices"][0]["message"]["content"]
-                                .as_str()
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            if !content.is_empty() {
-                                return Ok(content);
-                            }
-                            // 万一模型还是把内容放进了思考段，就兜底取出来
-                            let think = v["choices"][0]["message"]["reasoning_content"]
-                                .as_str()
-                                .unwrap_or("")
-                                .trim()
-                                .to_string();
-                            if !think.is_empty() {
-                                return Ok(format!("（思考）{think}"));
-                            }
-                            return Err("返回为空".to_string());
-                        }
+                for _ in 0..4 {
+                    let sent = agent
+                        .post(&format!("http://127.0.0.1:{}/v1/chat/completions", LLM_PORT))
+                        .header("Content-Type", "application/json")
+                        .send_json(&body);
+                    let resp = match sent {
+                        Ok(r) => r,
                         Err(e) => {
                             last = format!("{e}");
                             std::thread::sleep(Duration::from_millis(800));
+                            continue;
+                        }
+                    };
+                    // 503（还在加载）会被 ureq 当成 status 错误
+                    let mut resp = match resp {
+                        r if r.status().is_success() => r,
+                        r => {
+                            let code = r.status().as_u16();
+                            last = format!("HTTP {code}");
+                            std::thread::sleep(Duration::from_millis(800));
+                            continue;
+                        }
+                    };
+
+                    let mut reader = resp.body_mut().as_reader();
+                    let mut buf = [0u8; 4096];
+                    let mut tail = String::new();
+                    let mut think_prefix = false;
+                    let mut got_any = false;
+                    loop {
+                        let n = match reader.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(e) => return Err(format!("读取流失败: {e}")),
+                        };
+                        tail.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        while let Some(pos) = tail.find('\n') {
+                            let line = tail[..pos].trim_end_matches('\r').to_string();
+                            tail.drain(..=pos);
+                            let Some(data) = line.strip_prefix("data:") else {
+                                continue;
+                            };
+                            let data = data.trim();
+                            if data.is_empty() {
+                                continue;
+                            }
+                            if data == "[DONE]" {
+                                break;
+                            }
+                            let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+                                continue;
+                            };
+                            let d = &v["choices"][0]["delta"];
+                            if let Some(c) = d["content"].as_str() {
+                                if !c.is_empty() {
+                                    got_any = true;
+                                    let _ = tx.send(ChatEvent::Delta(c.to_string()));
+                                }
+                            } else if let Some(rc) = d["reasoning_content"].as_str() {
+                                if !rc.is_empty() {
+                                    got_any = true;
+                                    if !think_prefix {
+                                        think_prefix = true;
+                                        let _ = tx.send(ChatEvent::Delta("（思考）".into()));
+                                    }
+                                    let _ = tx.send(ChatEvent::Delta(rc.to_string()));
+                                }
+                            }
                         }
                     }
+                    if got_any {
+                        return Ok(());
+                    }
+                    last = "返回为空".into();
+                    std::thread::sleep(Duration::from_millis(600));
                 }
                 Err(format!("模型暂时不可用: {last}"))
             })();
-            let _ = tx.send(res);
+            match res {
+                Ok(()) => {
+                    let _ = tx.send(ChatEvent::Done);
+                }
+                Err(e) => {
+                    let _ = tx.send(ChatEvent::Err(e));
+                }
+            }
         });
     }
 
     fn poll(&mut self) {
-        if let Some(rx) = &self.rx {
-            if let Ok(res) = rx.try_recv() {
-                match res {
-                    Ok(s) => self.msgs.push((false, s)),
-                    Err(e) => self.msgs.push((false, format!("[错误] {e}"))),
+        let Some(rx) = self.rx.take() else { return };
+        let mut finished = false;
+        loop {
+            match rx.try_recv() {
+                Ok(ChatEvent::Delta(s)) => {
+                    self.got += s.chars().count();
+                    if let Some(last) = self.msgs.last_mut() {
+                        if !last.0 {
+                            last.1.push_str(&s);
+                        }
+                    }
                 }
-                self.busy = false;
-                self.started = None;
-                self.rx = None;
+                Ok(ChatEvent::Done) => {
+                    finished = true;
+                    break;
+                }
+                Ok(ChatEvent::Err(e)) => {
+                    if let Some(last) = self.msgs.last_mut() {
+                        if !last.0 && last.1.is_empty() {
+                            last.1 = format!("[错误] {e}");
+                        } else {
+                            last.1.push_str(&format!("\n\n[错误] {e}"));
+                        }
+                    }
+                    finished = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
             }
+        }
+        if finished {
+            self.busy = false;
+            self.started = None;
+        } else {
+            self.rx = Some(rx);
         }
     }
 }
@@ -1198,7 +1302,7 @@ impl App {
                         .color(TEXT),
                 );
                 ui.label(
-                    egui::RichText::new("1.0 测试版 · 全部离线 · 无审查权重")
+                    egui::RichText::new("1.1 测试版 · 全部离线 · 无审查权重")
                         .size(11.0)
                         .color(MUTED),
                 );
@@ -1393,8 +1497,17 @@ impl App {
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        for (is_user, msg) in &self.chat.msgs {
+                        let n_msgs = self.chat.msgs.len();
+                        for (idx, (is_user, msg)) in self.chat.msgs.iter().enumerate() {
                             ui.add_space(6.0);
+                            let typing = self.chat.busy && idx + 1 == n_msgs && !*is_user;
+                            // 流式输出时在末尾加一个闪烁光标
+                            let shown = if typing {
+                                let blink = (ui.input(|i| i.time) * 2.0) as u64 % 2 == 0;
+                                format!("{}{}", msg, if blink { "▍" } else { " " })
+                            } else {
+                                msg.clone()
+                            };
                             ui.horizontal(|ui| {
                                 if *is_user {
                                     ui.add_space((ui.available_width() * 0.22).max(0.0));
@@ -1412,7 +1525,7 @@ impl App {
                                         ui.set_max_width(560.0);
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(msg)
+                                                egui::RichText::new(clean_md(&shown))
                                                     .size(13.5)
                                                     .color(TEXT)
                                                     .line_height(Some(21.0)),
@@ -1423,6 +1536,17 @@ impl App {
                             });
                         }
                         if self.chat.busy {
+                            let streamed = self.chat.msgs.last().map(|(u, m)| !*u && !m.is_empty()).unwrap_or(false);
+                            if streamed {
+                                // 已经在逐字往外吐了，只留一行轻提示
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(format!("已输出 {} 字", self.chat.got))
+                                        .size(10.5)
+                                        .color(egui::Color32::from_rgb(95, 100, 112)),
+                                );
+                                ui.ctx().request_repaint_after(Duration::from_millis(120));
+                            } else {
                             ui.add_space(8.0);
                             let elapsed = self
                                 .chat
@@ -1472,6 +1596,7 @@ impl App {
                                 ACCENT,
                             );
                             ui.ctx().request_repaint_after(Duration::from_millis(120));
+                            }
                         }
                     });
             });
@@ -1845,7 +1970,8 @@ impl eframe::App for App {
 
         if self.auto_text {
             self.auto_text = false;
-            self.chat.input = "用三句话介绍一下秦皇岛".into();
+            self.chat.input = std::env::var("HUB_TEST_PROMPT")
+                .unwrap_or_else(|_| "用三句话介绍一下秦皇岛".into());
             self.ensure_text();
             self.chat.send();
         }

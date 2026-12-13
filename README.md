@@ -1,4 +1,4 @@
-# 本地模型中心 Local Model Hub 1.0
+# 本地模型中心 Local Model Hub 1.1
 
 一个纯本地、完全离线的 AI 工作台启动器：文本对话 / 图片生成 / 视频生成三合一，**不依赖 WebView2（Edge 内核）**，用 Rust + egui 直接绘制界面，编译后是单文件 exe。
 
@@ -8,6 +8,7 @@
 
 - **三标签页**：文本（llama.cpp）、图片（stable-diffusion.cpp）、视频（Wan 2.2 TI2V）
 - **模型切换**：文本侧可切 Llama 3.1 8B abliterated / Qwen3 4B abliterated，切换时自动停掉旧服务
+- **逐字流式输出**：走 SSE（`stream: true`），边生成边渲染，末尾有闪烁光标与「已输出 N 字」计数，不必等整段生成完
 - **等待进度**：区分「加载权重」与「正在推理」两个阶段，显示已用时间与不确定进度条
 - **思考抑制**：Qwen3 走 `--jinja` + `enable_thinking=false`，直接给答案而不是先长篇思考
 - **资源占用面板**：每 2 秒扫描 sd-server / llama-server / sd-cli / local-painter / local-video 的进程数与内存
