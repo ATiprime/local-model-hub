@@ -233,21 +233,196 @@ fn port_open(port: u16) -> bool {
     .is_ok()
 }
 
-/// 把模型输出里的 markdown 噪声（**、行首 #）去掉，显示成干净正文
-fn clean_md(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for (i, line) in s.split('\n').enumerate() {
-        if i > 0 {
-            out.push('\n');
+/// 把一行 markdown 文本编成 LayoutJob：**强调** 走粗体族，流式末尾由暗渐亮。
+/// `fade_from` 是「从第几个字符开始渐亮」，`caret` 决定是否在末尾补一个光标。
+fn md_job(
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+    fade_from: Option<usize>,
+    caret: bool,
+) -> egui::text::LayoutJob {
+    let dim = egui::Color32::from_rgb(96, 100, 112);
+    let mut job = egui::text::LayoutJob::default();
+    let mut run = String::new();
+    let mut cur: (bool, egui::Color32) = (false, color);
+
+    let flush = |job: &mut egui::text::LayoutJob, run: &mut String, f: (bool, egui::Color32)| {
+        if run.is_empty() {
+            return;
         }
-        let mut l = line;
-        let trimmed = l.trim_start();
-        if trimmed.starts_with('#') {
-            l = trimmed.trim_start_matches('#').trim_start();
+        let fam = if f.0 {
+            egui::FontFamily::Name("bold".into())
+        } else {
+            egui::FontFamily::Proportional
+        };
+        job.append(
+            run,
+            0.0,
+            egui::text::TextFormat {
+                font_id: egui::FontId::new(size, fam),
+                color: f.1,
+                line_height: Some(21.0),
+                ..Default::default()
+            },
+        );
+        run.clear();
+    };
+
+    let mut bold = false;
+    let mut it = text.char_indices().peekable();
+    let mut abs = 0usize;
+    while let Some((_, ch)) = it.next() {
+        if ch == '*' {
+            if let Some((_, '*')) = it.peek() {
+                it.next();
+                flush(&mut job, &mut run, cur);
+                bold = !bold;
+                abs += 2;
+                continue;
+            }
         }
-        out.push_str(&l.replace("**", ""));
+        let c = match fade_from {
+            Some(fs) if abs >= fs => {
+                let t = ((abs - fs) as f32 / 14.0).clamp(0.0, 1.0);
+                let (a, b) = (dim, color);
+                let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+                egui::Color32::from_rgb(
+                    mix(a.r(), b.r()),
+                    mix(a.g(), b.g()),
+                    mix(a.b(), b.b()),
+                )
+            }
+            _ => color,
+        };
+        let want = (bold, c);
+        if want != cur {
+            flush(&mut job, &mut run, cur);
+            cur = want;
+        }
+        if ch == '\n' {
+            run.push('\n');
+        } else {
+            run.push(ch);
+        }
+        abs += 1;
     }
-    out
+    flush(&mut job, &mut run, cur);
+    if caret {
+        job.append(
+            "▍",
+            0.0,
+            egui::text::TextFormat {
+                font_id: egui::FontId::proportional(size),
+                color: egui::Color32::from_rgb(150, 156, 170),
+                line_height: Some(21.0),
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+/// 画一个小表格（markdown 管道表格），首行作表头
+fn draw_md_table(ui: &mut egui::Ui, rows: &[Vec<String>], id: usize) {
+    if rows.is_empty() {
+        return;
+    }
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).clamp(1, 8);
+    egui::Frame::new()
+        .fill(egui::Color32::from_rgb(23, 25, 30))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_max_width(560.0);
+            egui::Grid::new(("md_table", id))
+                .num_columns(cols)
+                .striped(true)
+                .spacing([18.0, 6.0])
+                .show(ui, |ui| {
+                    for (r, row) in rows.iter().enumerate() {
+                        for c in 0..cols {
+                            let cell = row.get(c).map(|s| s.replace("**", "")).unwrap_or_default();
+                            let txt = egui::RichText::new(cell).size(12.5);
+                            if r == 0 {
+                                ui.label(txt.strong().color(egui::Color32::from_rgb(178, 192, 255)));
+                            } else {
+                                ui.label(txt.color(TEXT));
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+/// 渲染一条助手消息：普通段落走 md_job，管道表格走 draw_md_table
+fn draw_assistant(ui: &mut egui::Ui, text: &str, streaming: bool, caret: bool) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut i = 0usize;
+    let mut table_id = 0usize;
+    let mut para: Vec<String> = Vec::new();
+
+    fn flush_para(
+        ui: &mut egui::Ui,
+        para: &mut Vec<String>,
+        streaming: bool,
+        caret: bool,
+        last: bool,
+    ) {
+        if para.is_empty() {
+            return;
+        }
+        let mut joined = String::new();
+        for (k, l) in para.iter().enumerate() {
+            if k > 0 {
+                joined.push('\n');
+            }
+            let t = l.trim_start();
+            if t.starts_with('#') {
+                joined.push_str(t.trim_start_matches('#').trim_start());
+            } else {
+                joined.push_str(l.trim_end());
+            }
+        }
+        para.clear();
+        if joined.trim().is_empty() {
+            return;
+        }
+        let n = joined.chars().count();
+        let fade = if streaming && last {
+            Some(n.saturating_sub(16))
+        } else {
+            None
+        };
+        let job = md_job(&joined, 13.5, TEXT, fade, streaming && last && caret);
+        ui.add(egui::Label::new(job).wrap());
+    }
+
+    while i < lines.len() {
+        let l = lines[i];
+        if l.trim_start().starts_with('|') {
+            flush_para(ui, &mut para, streaming, caret, false);
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            while i < lines.len() && lines[i].trim_start().starts_with('|') {
+                let raw = lines[i].trim().trim_matches('|').trim();
+                let sep = !raw.is_empty()
+                    && raw
+                        .chars()
+                        .all(|c| c == '-' || c == ':' || c == '|' || c == ' ');
+                if !sep && !raw.is_empty() {
+                    rows.push(raw.split('|').map(|s| s.trim().to_string()).collect());
+                }
+                i += 1;
+            }
+            draw_md_table(ui, &rows, table_id);
+            table_id += 1;
+            continue;
+        }
+        para.push(l.to_string());
+        i += 1;
+    }
+    flush_para(ui, &mut para, streaming, caret, true);
 }
 
 /// 文本服务是否真的加载完权重（llama-server 的 /health 为 ok 才算就绪）
@@ -961,6 +1136,10 @@ struct App {
     clean_msg: String,
     residuals: Vec<ProcInfo>,
     frames_dirs: usize,
+    /// 缓存的服务在线状态（文本 8080, 画图 8081），每 2 秒刷新，避免每帧做 TCP 探测
+    svc: (bool, bool),
+    /// 缓存的「模型是否已加载完」，每 400ms 才真正请求一次 /health
+    ready_cache: (Instant, bool),
     last_proc: Instant,
     text_child: Option<Child>,
     text_model: usize,
@@ -981,6 +1160,17 @@ impl App {
             for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts.families.entry(fam).or_default().insert(0, "cjk".to_owned());
             }
+        }
+        // 粗体族：微软雅黑 Bold，用来渲染 markdown 的 **强调**
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\msyhbd.ttc") {
+            fonts.font_data.insert(
+                "cjk-bold".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts.families.insert(
+                egui::FontFamily::Name("bold".into()),
+                vec!["cjk-bold".to_owned(), "cjk".to_owned()],
+            );
         }
         cc.egui_ctx.set_fonts(fonts);
 
@@ -1015,6 +1205,8 @@ impl App {
             clean_msg: String::new(),
             residuals: Vec::new(),
             frames_dirs: 0,
+            svc: (false, false),
+            ready_cache: (Instant::now() - Duration::from_secs(5), false),
             last_proc: Instant::now() - Duration::from_secs(5),
             text_child: None,
             text_model: std::env::var("HUB_TEXT_MODEL")
@@ -1108,6 +1300,15 @@ impl App {
         std::thread::sleep(Duration::from_millis(1500));
     }
 
+    /// 每帧都会问一次「模型加载完没」，但真的发 HTTP 最多 2.5 次/秒，
+    /// 否则界面线程会被 600ms 超时的请求拖住，输入就卡了
+    fn text_ready_cached(&mut self) -> bool {
+        if self.ready_cache.0.elapsed() > Duration::from_millis(400) {
+            self.ready_cache = (Instant::now(), text_ready());
+        }
+        self.ready_cache.1
+    }
+
     fn refresh_sys(&mut self) {
         if self.last_sys.elapsed() < Duration::from_millis(700) {
             return;
@@ -1135,6 +1336,7 @@ impl App {
 
         if self.last_proc.elapsed() > Duration::from_millis(2000) {
             self.last_proc = Instant::now();
+            self.svc = (port_open(LLM_PORT), port_open(SD_PORT));
             self.residuals = list_procs(&[
                 "sd-server.exe",
                 "llama-server.exe",
@@ -1302,7 +1504,7 @@ impl App {
                         .color(TEXT),
                 );
                 ui.label(
-                    egui::RichText::new("1.1 测试版 · 全部离线 · 无审查权重")
+                    egui::RichText::new("1.2 测试版 · 全部离线 · 无审查权重")
                         .size(11.0)
                         .color(MUTED),
                 );
@@ -1376,7 +1578,7 @@ impl App {
                 ui.separator();
                 ui.add_space(10.0);
 
-                let (t_ok, i_ok) = (port_open(LLM_PORT), port_open(SD_PORT));
+                let (t_ok, i_ok) = self.svc;
                 ui.horizontal(|ui| {
                     draw_icon(ui, IconKind::Chat, if t_ok { OK } else { MUTED }, 12.0);
                     ui.label(
@@ -1498,16 +1700,10 @@ impl App {
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
                         let n_msgs = self.chat.msgs.len();
+                        let blink = (ui.input(|i| i.time) * 2.0) as u64 % 2 == 0;
                         for (idx, (is_user, msg)) in self.chat.msgs.iter().enumerate() {
                             ui.add_space(6.0);
                             let typing = self.chat.busy && idx + 1 == n_msgs && !*is_user;
-                            // 流式输出时在末尾加一个闪烁光标
-                            let shown = if typing {
-                                let blink = (ui.input(|i| i.time) * 2.0) as u64 % 2 == 0;
-                                format!("{}{}", msg, if blink { "▍" } else { " " })
-                            } else {
-                                msg.clone()
-                            };
                             ui.horizontal(|ui| {
                                 if *is_user {
                                     ui.add_space((ui.available_width() * 0.22).max(0.0));
@@ -1523,15 +1719,22 @@ impl App {
                                     .inner_margin(egui::Margin::symmetric(13, 10))
                                     .show(ui, |ui| {
                                         ui.set_max_width(560.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(clean_md(&shown))
-                                                    .size(13.5)
-                                                    .color(TEXT)
-                                                    .line_height(Some(21.0)),
-                                            )
-                                            .wrap(),
-                                        );
+                                        if *is_user {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(msg)
+                                                        .size(13.5)
+                                                        .color(TEXT)
+                                                        .line_height(Some(21.0)),
+                                                )
+                                                .wrap(),
+                                            );
+                                        } else {
+                                            ui.vertical(|ui| {
+                                                ui.set_max_width(560.0);
+                                                draw_assistant(ui, msg, typing, typing && blink);
+                                            });
+                                        }
                                     });
                             });
                         }
@@ -1553,7 +1756,7 @@ impl App {
                                 .started
                                 .map(|t| t.elapsed().as_secs_f32())
                                 .unwrap_or(0.0);
-                            let loading = !text_ready();
+                            let loading = !self.text_ready_cached();
                             let dots = match ((elapsed * 2.0) as u32) % 4 {
                                 0 => "",
                                 1 => ".",
@@ -2003,7 +2206,7 @@ impl eframe::App for App {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let (t_ok, i_ok) = (port_open(LLM_PORT), port_open(SD_PORT));
+                    let (t_ok, i_ok) = self.svc;
                     draw_icon(ui, IconKind::Chat, if t_ok { OK } else { MUTED }, 11.0);
                     ui.label(
                         egui::RichText::new(if t_ok { "文本 在线" } else { "文本 离线" })
