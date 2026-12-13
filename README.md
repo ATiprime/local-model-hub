@@ -34,6 +34,21 @@ cargo build --release
 
 依赖钉在 `eframe = "0.31"`。0.38 起 `SidePanel`、`Frame::new()`、`ctx.set_style` 等 API 有大改，直接升级会编译不过。
 
+### 图标与版本信息
+
+exe 的文件图标与属性不依赖额外 crate：先把资源编译成 `.res`，再由 `build.rs` 的 `cargo:rustc-link-arg` 交给链接器。
+
+```powershell
+# 1) 生成多尺寸图标（16/24/32/48/64/128/256）
+python assets\make_icon.py
+# 2) 编译资源（需要 rc.exe，Windows SDK 自带）
+cd assets; rc /nologo /fo app.res app.rc; cd ..
+# 3) 正常编译，图标与版本信息会一起进 exe
+cargo build --release
+```
+
+`app.rc` 同时声明 VERSIONINFO：文件说明「本地模型中心 Local Model Hub」、版本 1.0.0.0、许可 MIT。
+
 ## 目录与端口约定
 
 程序本身不包含模型，按以下路径读取（可在 `src/main.rs` 顶部的常量里改）：
