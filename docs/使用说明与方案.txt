@@ -1,0 +1,135 @@
+本地模型中心 · 架构与打包方案
+================================
+
+一、现在到底用哪个模型
+----------------------
+图片生成：
+  主力      D:\models\sd-models\sd_turbo-f16-q8_0.gguf        （1.88 GB，SD2.x turbo，4 步 8–10 秒）
+  精修底座  D:\models\sd-models\stable-diffusion-v1-5-pruned-emaonly-Q8_0.gguf（1.64 GB）
+  结构控制  D:\models\controlnet\control_v11p_sd15_canny_fp16.safetensors（0.67 GB）
+
+视频生成：
+  Wan2.2-TI2V-5B Q4_K_M  3.20 GB（默认，快）
+  Wan2.2-TI2V-5B Q8_0    5.03 GB（画质好，内存多 1.8 GB）
+  Wan2.2_VAE             1.31 GB
+  umt5-xxl-encoder Q4    3.40 GB
+
+文本对话：Llama 3.1 8B abliterated Q4_K_M（4.58 GB）
+
+二、为什么不用 WebView2（Edge 内核）
+-------------------------------------
+Tauri / Electron 这类方案本质是「系统浏览器 + 网页」：
+  · 依赖 WebView2 Runtime，系统里没有或版本不对就白屏；
+  · 进程结构是 exe + 若干 WebView2 子进程，内存常驻 150–300 MB；
+  · 渲染走 Edge 的合成器，在核显上还会额外抢显存。
+
+本方案改用 egui（纯 Rust 立即模式 GUI）：
+  · 全部用 DirectX/OpenGL 直接绘制，没有 HTML/CSS/JS，没有任何浏览器运行时；
+  · 单文件 exe，静态链接，8.2 MB，拷走即用；
+  · 内存占用约 60–90 MB，不占显存做合成；
+  · 中文字体从 C:\Windows\Fonts\simhei.ttf 运行时加载，不打包字体，体积小；
+  · 缺点：没有网页生态，复杂排版要自己写布局（本项目已封装好三套面板）。
+
+三、程序结构
+------------
+local-hub.exe（单进程）
+├─ 主线程：egui 渲染循环（60 fps，仅在有交互或任务进行时重绘）
+├─ 侧栏：模型类别切换（文本 / 图片 / 视频）+ 服务状态灯 + 启停
+├─ 文本页：聊天气泡界面，调 llama-server :8080 /v1/chat/completions
+├─ 图片页：参数面板 + 结果墙，调 sd-server :8081 /sdapi/v1/txt2img
+└─ 视频页：参数面板 + 系统状态卡 + 逐帧播放，直接 spawn sd-cli.exe
+
+后台进程按需拉起，不在启动时预加载：
+  llama-server  -m Llama-3.1-8B -c 4096 -t 8 --port 8080
+  sd-server     -m sd_turbo --listen-port 8081 --steps 4 --cfg-scale 1.0
+  sd-cli        -M vid_gen -m Wan2.2-... --video-frames N --fps 12 --temporal-tiling
+
+线程模型：
+  每个任务（对话 / 出图 / 出片）跑在独立 std::thread 里，
+  通过 mpsc 通道把结果回传给 UI 线程，UI 永不阻塞；
+  任务进行中每 250 ms 主动 request_repaint，保证进度实时刷新。
+
+四、视频页的两个安全功能
+------------------------
+1) 清理内存
+   · 杀掉 sd-server / llama-server（含外部启动的同名进程）
+   · 用 SetProcessWorkingSetSize 收缩自身工作集
+   · 前后对比可用内存，显示「释放 X GB」
+   · 生成视频前自动执行一次，避免三个模型同时驻留共享内存
+
+2) 状态与冲突检测（每次生成前实时计算）
+   读取项：GetSystemPowerStatus（是否插电 / 电量）、GlobalMemoryStatusEx（可用内存）、
+           GetSystemTimes（CPU 占用）
+   风险规则：
+   · 电池供电                        → 中风险（GPU 频率受限，已发生过 0x119 崩溃）
+   · 可用内存 < 需求（Q4≈8.6 GB / Q8≈10.5 GB） → 高风险，锁定生成按钮
+   · 可用内存 < 需求 + 3 GB          → 中风险，建议先清理
+   · 文本/图片服务仍在运行            → 中风险（会被自动清理）
+   · 帧数 > 12                       → 中风险；> 20 → 高风险
+   · 步数 > 24、选 Q8                → 中风险；电池 + Q8 → 高风险
+   高风险时按钮变灰，需要勾选「忽略风险强制生成」才能继续。
+
+五、打包方法（可复现）
+----------------------
+1. 安装 Rust（MSVC 工具链）
+2. cargo new local-hub && cd local-hub
+   cargo add eframe@0.31 image serde_json
+   cargo add ureq --features json
+   cargo add base64
+3. 界面与逻辑写在 src/main.rs，release 编译：
+   cargo build --release
+4. 产物：target\release\local-hub.exe（单文件，无需安装运行库）
+5. 分发：直接把 exe 拷到任意目录，建个桌面快捷方式即可。
+
+若要嵌图标和版本信息，再加 build.rs + winres，或用 cargo-wix 打 msi；
+纯绿色使用则完全不需要。
+
+六、已知边界
+------------
+· 视频稳定性上限：480×320、≤12 帧；640×480 曾两次触发 0x119 重启。
+· 建议插电再跑视频；电池工况下 GPU 供电受限，崩溃概率显著上升。
+· TDR 放宽未生效（注册表写入被拒），需管理员执行：
+  reg add "HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" /v TdrDelay /t REG_DWORD /d 10 /f
+· 图片走 sd-server 常驻，第二次起出图约 8 秒；视频每次都要重载 Wan，加载约 20 秒。
+
+七、资源占用与并发实测（2026-12-13，电池工况）
+----------------------------------------------
+同时常驻文本 + 图片两个模型：
+  llama-server（Llama 3.1 8B Q4）   4.5 GB
+  sd-server（SD turbo Q8）          2.1 GB
+  合计                              6.6 GB，可用内存 20.7 → 14.1 GB
+
+延迟对比（512²、4 步；对话 160 token）：
+  单独出图            6.1 秒
+  单独对话            5.2 秒
+  两者并发出图        8.1 秒（+33%）
+  两者并发对话       10.8 秒（+108%）
+
+结论：文本 + 图片可以同时开，属于“能用、略慢”，瓶颈是共享内存带宽与核显串行执行。
+视频不能与它们共存——必须先点视频页的「清理图片+文本」。
+
+八、更轻模型的搭配建议
+----------------------
+文本：
+  Qwen3-4B-Instruct Q4_K_M   ≈ 2.5 GB（比 8B 省 2 GB，速度约快 1 倍）
+  Qwen3-1.7B Q4_K_M          ≈ 1.1 GB（翻译/改写够用）
+图片：
+  SD1.5 Q4_K_S               ≈ 1.0 GB（画质低于 turbo，但可配 ControlNet）
+视频：
+  Wan 2.2 TI2V 5B Q3_K_M     ≈ 2.5 GB（能省内存，但画质下降明显，不建议）
+
+推荐组合：
+  常驻轻量：Qwen3-4B + SD turbo        ≈ 4.4 GB，可长期开着
+  三件套同开：4B + SD1.5 Q4 + Wan Q4   ≈ 12 GB，容量够但核显仍会互相拖慢，视频风险不降
+注意：换轻模型主要降低的是“内存压力与加载时间”，不会让视频更稳——
+      视频崩的是显存调度，不是容量。
+
+九、视频页的残留清理
+--------------------
+视频页底部「残留占用（每 2 秒刷新）」会列出：
+  sd-server / llama-server / sd-cli / local-painter / local-video
+  各自的进程数与占用内存，以及 frames_* 临时帧目录数量。
+两个按钮：
+  「清理图片+文本」      杀掉 sd-server、llama-server（含外部启动的孤儿进程）
+  「清理全部残留」        再加 sd-cli 与 local-painter/video，并删除临时帧目录
+清理后显示：清了几个进程、几个目录、释放多少 GB、现可用多少 GB。
