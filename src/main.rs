@@ -233,16 +233,17 @@ fn port_open(port: u16) -> bool {
     .is_ok()
 }
 
-/// 把一行 markdown 文本编成 LayoutJob：**强调** 走粗体族，流式末尾由暗渐亮。
-/// `fade_from` 是「从第几个字符开始渐亮」，`caret` 决定是否在末尾补一个光标。
+/// 把一段 markdown 编成 LayoutJob：**强调** 走粗体族；
+/// `fade_last` 是最后一个字符的浮现进度（0=全暗，1=正常亮度），用来做逐字浮现。
 fn md_job(
     text: &str,
     size: f32,
     color: egui::Color32,
-    fade_from: Option<usize>,
+    fade_last: Option<f32>,
     caret: bool,
 ) -> egui::text::LayoutJob {
-    let dim = egui::Color32::from_rgb(96, 100, 112);
+    let dim = egui::Color32::from_rgb(88, 92, 104);
+    let n_chars = text.chars().count();
     let mut job = egui::text::LayoutJob::default();
     let mut run = String::new();
     let mut cur: (bool, egui::Color32) = (false, color);
@@ -282,9 +283,9 @@ fn md_job(
                 continue;
             }
         }
-        let c = match fade_from {
-            Some(fs) if abs >= fs => {
-                let t = ((abs - fs) as f32 / 14.0).clamp(0.0, 1.0);
+        let c = match fade_last {
+            Some(t) if abs + 1 == n_chars => {
+                let t = t.clamp(0.0, 1.0);
                 let (a, b) = (dim, color);
                 let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
                 egui::Color32::from_rgb(
@@ -356,9 +357,25 @@ fn draw_md_table(ui: &mut egui::Ui, rows: &[Vec<String>], id: usize) {
         });
 }
 
-/// 渲染一条助手消息：普通段落走 md_job，管道表格走 draw_md_table
-fn draw_assistant(ui: &mut egui::Ui, text: &str, streaming: bool, caret: bool) {
-    let lines: Vec<&str> = text.split('\n').collect();
+/// 渲染一条助手消息：普通段落走 md_job，管道表格走 draw_md_table。
+/// `visible` = (当前该显示多少个字符, 末字浮现进度)，用来做逐字浮现的动画。
+fn draw_assistant(
+    ui: &mut egui::Ui,
+    text: &str,
+    visible: Option<(usize, Option<f32>)>,
+    caret: bool,
+) {
+    // 只渲染到 visible 个字符
+    let shown: &str = match visible {
+        Some((n, _)) if n < text.chars().count() => match text.char_indices().nth(n) {
+            Some((i, _)) => &text[..i],
+            None => text,
+        },
+        _ => text,
+    };
+    let fade_last = visible.and_then(|(_, f)| f);
+
+    let lines: Vec<&str> = shown.split('\n').collect();
     let mut i = 0usize;
     let mut table_id = 0usize;
     let mut para: Vec<String> = Vec::new();
@@ -366,7 +383,7 @@ fn draw_assistant(ui: &mut egui::Ui, text: &str, streaming: bool, caret: bool) {
     fn flush_para(
         ui: &mut egui::Ui,
         para: &mut Vec<String>,
-        streaming: bool,
+        fade_last: Option<f32>,
         caret: bool,
         last: bool,
     ) {
@@ -389,20 +406,14 @@ fn draw_assistant(ui: &mut egui::Ui, text: &str, streaming: bool, caret: bool) {
         if joined.trim().is_empty() {
             return;
         }
-        let n = joined.chars().count();
-        let fade = if streaming && last {
-            Some(n.saturating_sub(16))
-        } else {
-            None
-        };
-        let job = md_job(&joined, 13.5, TEXT, fade, streaming && last && caret);
+        let job = md_job(&joined, 13.5, TEXT, if last { fade_last } else { None }, last && caret);
         ui.add(egui::Label::new(job).wrap());
     }
 
     while i < lines.len() {
         let l = lines[i];
         if l.trim_start().starts_with('|') {
-            flush_para(ui, &mut para, streaming, caret, false);
+            flush_para(ui, &mut para, fade_last, caret, false);
             let mut rows: Vec<Vec<String>> = Vec::new();
             while i < lines.len() && lines[i].trim_start().starts_with('|') {
                 let raw = lines[i].trim().trim_matches('|').trim();
@@ -422,7 +433,7 @@ fn draw_assistant(ui: &mut egui::Ui, text: &str, streaming: bool, caret: bool) {
         para.push(l.to_string());
         i += 1;
     }
-    flush_para(ui, &mut para, streaming, caret, true);
+    flush_para(ui, &mut para, fade_last, caret, true);
 }
 
 /// 文本服务是否真的加载完权重（llama-server 的 /health 为 ok 才算就绪）
@@ -669,6 +680,14 @@ struct ChatState {
     /// 当前这一轮已经收到的字符数，用于显示「已输出 N 字」
     got: usize,
     rx: Option<Receiver<ChatEvent>>,
+    /// 实际上屏的字符数（逐字浮现的进度）
+    reveal: usize,
+    /// 上一个字符浮现的时刻，用来算当前这个字的亮度
+    step_at: Instant,
+    /// 每个字符浮现所需的毫秒数（可用 HUB_FADE_MS 覆盖，默认 40）
+    step_ms: u64,
+    /// 逐字浮现开关（关掉=整段直接出现，CPU 回落到 1.1 水平）
+    animate: bool,
 }
 
 impl ChatState {
@@ -683,6 +702,75 @@ impl ChatState {
             started: None,
             got: 0,
             rx: None,
+            reveal: 0,
+            step_at: Instant::now(),
+            step_ms: std::env::var("HUB_FADE_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(40)
+                .clamp(4, 2000),
+            animate: std::env::var("HUB_NO_ANIM").is_err(),
+        }
+    }
+
+    /// 还有字符没浮现完（生成结束也得继续把尾巴放出来）
+    fn revealing(&self) -> bool {
+        self.msgs
+            .last()
+            .filter(|(u, _)| !*u)
+            .map(|(_, m)| m.chars().count() > self.reveal)
+            .unwrap_or(false)
+    }
+
+    /// 逐字浮现：每 step 毫秒放出一个字符，放出来的字在 step 内由暗变亮；
+    /// 返回（已显示字符数，末字亮度 0~1，是否还在浮现）
+    fn tick_reveal(&mut self) -> (usize, Option<f32>, bool) {
+        const STEP_FAST_MS: u64 = 9;
+        let target = self
+            .msgs
+            .last()
+            .filter(|(u, _)| !*u)
+            .map(|(_, m)| m.chars().count())
+            .unwrap_or(0);
+        if self.reveal > target {
+            self.reveal = target;
+        }
+        if !self.animate {
+            self.reveal = target;
+            return (target, None, false);
+        }
+        let behind = target - self.reveal;
+        // 落后太多（比如一次来了几十字）就加速追，避免动画拖在模型后面
+        let step = if behind > 240 { STEP_FAST_MS.min(self.step_ms) } else { self.step_ms };
+        if behind > 0 {
+            let steps = (self.step_at.elapsed().as_millis() as u64 / step) as usize;
+            if steps > 0 {
+                self.reveal = (self.reveal + steps).min(target);
+                self.step_at += Duration::from_millis(step * steps as u64);
+            }
+        }
+        let more = self.reveal < target;
+        let fade = if more {
+            Some((self.step_at.elapsed().as_secs_f32() * 1000.0 / step as f32).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        (self.reveal, fade, more)
+    }
+
+    /// 下一次重绘的间隔：正好一个字符的浮现步长，才能保证「暗→明」各画一帧
+    fn reveal_repaint_ms(&self) -> u64 {
+        let target = self
+            .msgs
+            .last()
+            .filter(|(u, _)| !*u)
+            .map(|(_, m)| m.chars().count())
+            .unwrap_or(0);
+        let behind = target.saturating_sub(self.reveal);
+        if behind > 240 {
+            9
+        } else {
+            self.step_ms
         }
     }
 
@@ -696,6 +784,8 @@ impl ChatState {
         self.msgs.push((false, String::new())); // 占位，增量会往这里追加
         self.busy = true;
         self.got = 0;
+        self.reveal = 0;
+        self.step_at = Instant::now();
         self.started = Some(Instant::now());
 
         let mut history: Vec<serde_json::Value> = Vec::new();
@@ -1504,7 +1594,7 @@ impl App {
                         .color(TEXT),
                 );
                 ui.label(
-                    egui::RichText::new("1.2 测试版 · 全部离线 · 无审查权重")
+                    egui::RichText::new("1.3 测试版 · 全部离线 · 无审查权重")
                         .size(11.0)
                         .color(MUTED),
                 );
@@ -1629,6 +1719,16 @@ impl App {
                     self.switch_text_model(idx);
                 }
 
+                ui.add_space(6.0);
+                let mut anim = self.chat.animate;
+                if ui
+                    .checkbox(&mut anim, egui::RichText::new("逐字浮现").size(11.0).color(MUTED))
+                    .on_hover_text("每个字符由暗渐亮地出现；关掉则直接整段追加，CPU 占用回落到 1.1 水平")
+                    .changed()
+                {
+                    self.chat.animate = anim;
+                }
+
                 ui.add_space(10.0);
                 if ui
                     .add_sized([ui.available_width(), 30.0], egui::Button::new("启动全部服务"))
@@ -1695,6 +1795,8 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(18, 14)),
             )
             .show_inside(ui, |ui| {
+                // 先把逐字浮现的进度算出来（会改 self.chat，必须在借用 msgs 之前做）
+                let (visible, fade, revealing) = self.chat.tick_reveal();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
@@ -1732,7 +1834,13 @@ impl App {
                                         } else {
                                             ui.vertical(|ui| {
                                                 ui.set_max_width(560.0);
-                                                draw_assistant(ui, msg, typing, typing && blink);
+                                                // 最后一条助手消息按浮现进度显示（生成结束后尾巴也继续放）
+                                                let vis = if idx + 1 == n_msgs {
+                                                    Some((visible, fade))
+                                                } else {
+                                                    None
+                                                };
+                                                draw_assistant(ui, msg, vis, typing && blink);
                                             });
                                         }
                                     });
@@ -1748,7 +1856,9 @@ impl App {
                                         .size(10.5)
                                         .color(egui::Color32::from_rgb(95, 100, 112)),
                                 );
-                                ui.ctx().request_repaint_after(Duration::from_millis(120));
+                                ui.ctx().request_repaint_after(Duration::from_millis(
+                                    if revealing { self.chat.reveal_repaint_ms() } else { 120 },
+                                ));
                             } else {
                             ui.add_space(8.0);
                             let elapsed = self
@@ -2179,8 +2289,13 @@ impl eframe::App for App {
             self.chat.send();
         }
 
-        if self.chat.busy || self.image.busy || self.video.busy {
-            ctx.request_repaint_after(Duration::from_millis(250));
+        if self.chat.busy || self.image.busy || self.video.busy || self.chat.revealing() {
+            let ms = if self.chat.revealing() {
+                self.chat.reveal_repaint_ms()
+            } else {
+                250
+            };
+            ctx.request_repaint_after(Duration::from_millis(ms));
         }
 
         if self.auto_test && self.tab == Tab::Image && !self.image.busy && port_open(SD_PORT) {
@@ -2279,3 +2394,27 @@ fn main() -> eframe::Result {
 
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fade_hits_only_last_char() {
+        let dim = egui::Color32::from_rgb(88, 92, 104);
+        let job = md_job("长江三峡位于", 13.5, TEXT, Some(0.0), false);
+        let last = job.sections.last().unwrap();
+        assert_eq!(last.format.color, dim, "末字应为暗色");
+        let first = job.sections.first().unwrap();
+        assert_eq!(first.format.color, TEXT, "前面的字应为正常色");
+        assert_eq!(last.byte_range.end, "长江三峡位于".len());
+    }
+
+    #[test]
+    fn fade_full_brightness_matches_text() {
+        let job = md_job("abc", 13.5, TEXT, Some(1.0), false);
+        for s in &job.sections {
+            assert_eq!(s.format.color, TEXT);
+        }
+    }
+}
