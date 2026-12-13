@@ -1832,6 +1832,12 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 先把整窗背景铺一遍：任何面板之间没画到的缝隙都不会露出黑色。
+        // 必须用 egui 自己的 background 层，否则会盖在面板之上（新建同序层会排在后面）。
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::background())
+            .rect_filled(screen, 0.0, SIDE);
+
         self.chat.poll();
         self.image.poll(ctx);
         self.video.poll(ctx);
